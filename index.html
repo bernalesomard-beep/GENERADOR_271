@@ -186,6 +186,7 @@ Toma la hoja PLANTILLA (cabecera OREF = pedido, OLINCL = correlativo de línea),
 <span class="material-symbols-outlined text-[16px]">warning</span>
 <span id="split-warning-text"></span>
 </div>
+<div class="hidden" id="stock-check-panel"></div>
 <div class="flex flex-col space-y-4" id="generated-files-container">
 <div class="bg-surface-container-lowest border border-outline-variant/70 rounded-2xl p-8 shadow-2xl text-center text-on-surface-variant font-body text-sm" id="generated-empty-state">
 Aún no se ha generado ningún archivo. Suba un archivo y presione "Procesar y Generar ORD".
@@ -450,16 +451,15 @@ Aún no se ha generado ningún archivo. Suba un archivo y presione "Procesar y G
 
   // Devuelve el mayor correlativo ya usado para este código ORD + fecha.
   function nextCorrelativoBase(ordCode, dateStr) {
-    var prefix = ordCode + '_' + dateStr + '_';
+    // Correlativo del día: considera TODOS los archivos del histórico generados en esa fecha
+    // (terminan en _DDMMAAAA_NN.xls), sin importar el prefijo/nombre que tuvieran.
+    var re = new RegExp('_' + dateStr + '_(\d+)\.xls$', 'i');
     var maxCorr = 0;
     state.historicoEntries.forEach(function (entry) {
-      if (entry.nombreArchivo && entry.nombreArchivo.indexOf(prefix) === 0) {
-        var resto = entry.nombreArchivo.slice(prefix.length);
-        var m = resto.match(/^(\d+)/);
-        if (m) {
-          var n = parseInt(m[1], 10);
-          if (n > maxCorr) maxCorr = n;
-        }
+      var m = entry.nombreArchivo && entry.nombreArchivo.match(re);
+      if (m) {
+        var n = parseInt(m[1], 10);
+        if (n > maxCorr) maxCorr = n;
       }
     });
     return maxCorr;
@@ -559,10 +559,238 @@ Aún no se ha generado ningún archivo. Suba un archivo y presione "Procesar y G
     return files;
   }
 
+  // >>> STOCK-CHECK-PURE-START
+  var STOCK_SEP = '\u0001';
+
+  function parseCSV(text) {
+    var rows = [], row = [], field = '', inQ = false;
+    for (var i = 0; i < text.length; i++) {
+      var ch = text.charAt(i);
+      if (inQ) {
+        if (ch === '"') {
+          if (text.charAt(i + 1) === '"') { field += '"'; i++; } else { inQ = false; }
+        } else { field += ch; }
+      } else if (ch === '"') { inQ = true; }
+      else if (ch === ',') { row.push(field); field = ''; }
+      else if (ch === '\n') { row.push(field); rows.push(row); row = []; field = ''; }
+      else if (ch === '\r') { /* se ignora */ }
+      else { field += ch; }
+    }
+    if (field !== '' || row.length) { row.push(field); rows.push(row); }
+    return rows;
+  }
+
+  function normText(v) { return String(v === null || v === undefined ? '' : v).trim().toUpperCase(); }
+  // Código sin las 2 primeras letras (prefijo), p. ej. IV12-00000022 -> 12-00000022
+  function normCode(v) { return normText(v).replace(/^[A-Z]{2}/, ''); }
+  function toNum(v) {
+    var n = Number(String(v === null || v === undefined ? '' : v).replace(/,/g, '').trim());
+    return isNaN(n) ? 0 : n;
+  }
+
+  // Índice del saldo: suma por WHS + CÓDIGO + LOTE FÍSICO
+  function buildStockIndex(csvText) {
+    var data = parseCSV(csvText);
+    if (!data.length) throw new Error('El saldo llegó vacío.');
+    var h = data[0].map(function (x) { return String(x).trim().toUpperCase(); });
+    var iW = h.indexOf('WHS'), iC = h.indexOf('CODIGO'), iL = h.indexOf('LOTE FISICO'),
+        iS = h.indexOf('SALDO'), iE = h.indexOf('EXPIRA');
+    if (iW < 0 || iC < 0 || iL < 0 || iS < 0) {
+      throw new Error('No se encontraron las columnas WHS, CODIGO, LOTE FISICO y SALDO en la hoja de saldo.');
+    }
+    var stock = {}, items = {}, lineas = 0;
+    for (var r = 1; r < data.length; r++) {
+      var row = data[r];
+      if (!row || row.length <= iS) continue;
+      var cod = normCode(row[iC]);
+      if (!cod) continue;
+      var whs = normText(row[iW]);
+      var lot = normText(row[iL]);
+      var ik = whs + STOCK_SEP + cod;
+      var k = ik + STOCK_SEP + lot;
+      stock[k] = (stock[k] || 0) + toNum(row[iS]);
+      if (!items[ik]) items[ik] = {};
+      if (!(lot in items[ik])) items[ik][lot] = iE >= 0 ? String(row[iE] || '').trim() : '';
+      lineas++;
+    }
+    return { stock: stock, items: items, lineas: lineas };
+  }
+
+  // Cruza las filas de la ORD contra el saldo.
+  // Cols ORD (índice): 0 = pedido, 13 = código, 14 = cantidad, 15 = lote físico, 18 = WHS
+  function computeStockShortages(rows, idx) {
+    var avail = {};
+    Object.keys(idx.stock).forEach(function (k) { avail[k] = idx.stock[k]; });
+
+    var lines = [];
+    rows.forEach(function (r) {
+      var qty = toNum(r[14]);
+      if (!(qty > 0)) return;
+      lines.push({
+        oref: r[0], whs: normText(r[18]), codRaw: r[13], cod: normCode(r[13]),
+        lotRaw: r[15], lot: normText(r[15]), qty: qty, falta: 0
+      });
+    });
+
+    // 1) líneas con lote: se descuenta del lote exacto, en orden de aparición
+    lines.forEach(function (l) {
+      if (!l.lot) return;
+      var k = l.whs + STOCK_SEP + l.cod + STOCK_SEP + l.lot;
+      var have = avail[k] || 0;
+      var take = Math.min(have, l.qty);
+      avail[k] = have - take;
+      l.falta = l.qty - take;
+    });
+
+    // 2) líneas sin lote: se cubren con cualquier lote del mismo WHS + código
+    lines.forEach(function (l) {
+      if (l.lot) return;
+      var ik = l.whs + STOCK_SEP + l.cod;
+      var need = l.qty;
+      Object.keys(idx.items[ik] || {}).forEach(function (lot) {
+        if (need <= 0) return;
+        var k = ik + STOCK_SEP + lot;
+        var have = avail[k] || 0;
+        var take = Math.min(have, need);
+        avail[k] = have - take;
+        need -= take;
+      });
+      l.falta = need;
+    });
+
+    // 3) observaciones: ¿hay de otro lote (primero el que vence antes)?
+    var out = [];
+    lines.forEach(function (l) {
+      if (l.falta <= 0) return;
+      var ik = l.whs + STOCK_SEP + l.cod;
+      var lotsMap = idx.items[ik];
+      var obs;
+      if (!lotsMap) {
+        obs = 'No hay stock: el código no figura en el saldo del WHS ' + l.whs;
+      } else {
+        var others = Object.keys(lotsMap).filter(function (lot) {
+          return lot !== l.lot && (avail[ik + STOCK_SEP + lot] || 0) > 0;
+        }).sort(function (a, b) {
+          var ea = lotsMap[a] || '99999999', eb = lotsMap[b] || '99999999';
+          return ea < eb ? -1 : (ea > eb ? 1 : 0);
+        });
+        var need = l.falta, used = [];
+        others.forEach(function (lot) {
+          if (need <= 0) return;
+          var k = ik + STOCK_SEP + lot;
+          var take = Math.min(avail[k], need);
+          avail[k] -= take;
+          need -= take;
+          used.push(lot + ' (' + take + ' u.)');
+        });
+        var covered = l.falta - need;
+        if (covered <= 0) obs = 'No hay más stock';
+        else if (need <= 0) obs = 'Falta de este lote, pero hay de otro lote: ' + used.join(', ');
+        else obs = 'Falta de este lote; de otro lote solo hay ' + covered + ' u. (' + used.join(', ') + '); no hay más stock para ' + need + ' u.';
+      }
+      if (!l.lot) obs = 'Línea sin lote. ' + obs;
+      out.push({
+        oref: l.oref, whs: l.whs, codigo: l.codRaw, lote: l.lotRaw,
+        pedidas: l.qty, faltan: l.falta, obs: obs
+      });
+    });
+    return { lineasVerificadas: lines.length, faltantes: out };
+  }
+  // <<< STOCK-CHECK-PURE-END
+
+  // ---------- Cruce de stock: conexión con la pantalla ----------
+  var SALDO_CSV_URL = 'https://docs.google.com/spreadsheets/d/e/2PACX-1vREnptY5onM9KVFslXKx_3aFSaLIVBgNSZxcMKiiZ6WpgxACTSoxnyhyGS8784QjaDcIwDS5szwIXs4/pub?gid=273620597&single=true&output=csv';
+  var stockPanel = document.getElementById('stock-check-panel');
+  var stockCheckToken = 0;
+  var stockReport = null; // { name, blob }
+
+  function setStockPanel(html) {
+    stockPanel.innerHTML = html;
+    stockPanel.classList.remove('hidden');
+  }
+  function resetStockPanel() {
+    stockCheckToken++;
+    stockReport = null;
+    stockPanel.innerHTML = '';
+    stockPanel.classList.add('hidden');
+  }
+
+  function buildStockReport(faltantes) {
+    var aoa = [['Pedido', 'WHS', 'Código', 'Lote', 'Unid. pedidas', 'Unid. que faltan', 'Observaciones']];
+    faltantes.forEach(function (f) {
+      aoa.push([String(f.oref), f.whs, String(f.codigo === null || f.codigo === undefined ? '' : f.codigo),
+        String(f.lote === null || f.lote === undefined ? '' : f.lote), f.pedidas, f.faltan, f.obs]);
+    });
+    var ws = XLSX.utils.aoa_to_sheet(aoa);
+    ws['!cols'] = [{ wch: 16 }, { wch: 6 }, { wch: 18 }, { wch: 16 }, { wch: 14 }, { wch: 16 }, { wch: 90 }];
+    var wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Faltantes');
+    var out = XLSX.write(wb, { bookType: 'biff8', type: 'array' });
+    var now = new Date();
+    // nombre distinto al de las ORD para no interferir con el correlativo del día
+    var name = 'FALTANTE_STOCK_' + formatDateForFilename(now) + '-' + pad2(now.getHours()) + pad2(now.getMinutes()) + '.xls';
+    return { name: name, blob: new Blob([out], { type: 'application/vnd.ms-excel' }) };
+  }
+
+  function downloadStockReport() {
+    if (stockReport) triggerBlobDownload(stockReport.blob, stockReport.name);
+  }
+  window.downloadStockReport = downloadStockReport;
+
+  function runStockCheck(rows) {
+    var token = ++stockCheckToken;
+    stockReport = null;
+    setStockPanel(
+      '<div class="bg-surface-container-low border border-outline-variant/70 text-on-surface-variant text-sm font-body rounded-xl px-4 py-3 flex items-center gap-2">' +
+      '<span class="material-symbols-outlined text-[18px]">hourglass_empty</span><span>Verificando stock contra el saldo…</span></div>');
+
+    fetch(SALDO_CSV_URL + '&_=' + Date.now(), { cache: 'no-store' })
+      .then(function (r) {
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return r.text();
+      })
+      .then(function (text) {
+        var idx = buildStockIndex(text);
+        var res = computeStockShortages(rows, idx);
+        if (token !== stockCheckToken) return;
+
+        if (!res.faltantes.length) {
+          setStockPanel(
+            '<div class="bg-tertiary-container/10 border border-tertiary/40 text-tertiary text-sm font-body font-semibold rounded-xl px-4 py-3 flex items-center gap-2">' +
+            '<span class="material-symbols-outlined text-[18px]">check_circle</span><span>Pedidos conforme con stock.</span>' +
+            '<span class="font-normal text-xs text-on-surface-variant">(' + res.lineasVerificadas + ' líneas verificadas)</span></div>');
+          return;
+        }
+
+        var unidades = 0, pedidos = {};
+        res.faltantes.forEach(function (f) { unidades += f.faltan; pedidos[String(f.oref)] = true; });
+        stockReport = buildStockReport(res.faltantes);
+        setStockPanel(
+          '<div class="bg-error-container/10 border border-error/40 text-sm font-body rounded-xl px-4 py-3 flex flex-col md:flex-row md:items-center md:justify-between gap-3">' +
+            '<div class="flex items-start gap-2 text-on-surface">' +
+              '<span class="material-symbols-outlined text-[18px] text-error">warning</span>' +
+              '<span><b>Hay faltante de stock:</b> ' + res.faltantes.length + ' línea(s), ' + unidades + ' unidad(es) en ' +
+              Object.keys(pedidos).length + ' pedido(s).</span>' +
+            '</div>' +
+            '<button class="px-4 py-2.5 bg-primary text-on-primary rounded-xl font-label-md font-semibold hover:opacity-95 transition-opacity flex items-center justify-center space-x-2 shadow-md" onclick="downloadStockReport()">' +
+              '<span class="material-symbols-outlined text-[16px]">download</span><span>Descargar faltantes (.xls)</span>' +
+            '</button>' +
+          '</div>');
+      })
+      .catch(function (e) {
+        if (token !== stockCheckToken) return;
+        setStockPanel(
+          '<div class="bg-tertiary-container/10 border border-tertiary/40 text-on-surface text-xs font-body rounded-xl px-4 py-3 flex items-start gap-2">' +
+          '<span class="material-symbols-outlined text-[16px]">info</span>' +
+          '<span>No se pudo verificar el stock (' + esc(e && e.message ? e.message : e) + '). Los ORD se generaron igual.</span></div>');
+      });
+  }
+
   function processFile(mode) {
     var isAruma = mode === 'aruma';
     clearError();
     splitWarning.classList.add('hidden');
+    resetStockPanel();
 
     if (!state.workbook) {
       showError('Primero suba un archivo.');
@@ -609,7 +837,7 @@ Aún no se ha generado ningún archivo. Suba un archivo y presione "Procesar y G
 
     // Construir los libros de salida
     var now = new Date();
-    var ordCode = extractOrdCode(state.baseName);
+    var ordCode = ARUMA_ORD_CODE; // siempre ORD000271, sin importar el nombre del archivo cargado
     var dateStr = formatDateForFilename(now);
     var correlativoBase = nextCorrelativoBase(ordCode, dateStr);
     state.generatedFiles = files.map(function (rowsChunk, idx) {
@@ -644,6 +872,7 @@ Aún no se ha generado ningún archivo. Suba un archivo y presione "Procesar y G
 
     renderGeneratedFiles();
     registerHistorico(state.generatedFiles);
+    runStockCheck(rows); // cruce ORD vs saldo (WHS + código + lote)
   }
 
   generateBtn.addEventListener('click', function () { processFile('normal'); });
@@ -1115,7 +1344,7 @@ Aún no se ha generado ningún archivo. Suba un archivo y presione "Procesar y G
 
     var chunks = packGroups(groups);
     var now = new Date();
-    var ordCode = sel[0].archivo.split('_')[0] || 'ORD000271';
+    var ordCode = ARUMA_ORD_CODE; // siempre ORD000271
     var dateStr = formatDateForFilename(now);
     var base = nextCorrelativoBase(ordCode, dateStr) + selDownloadCounter;
 
