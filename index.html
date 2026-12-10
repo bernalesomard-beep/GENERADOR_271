@@ -386,10 +386,48 @@ Aún no se ha generado ningún archivo. Suba un archivo y presione "Procesar y G
   function pad2(n) { return n < 10 ? '0' + n : String(n); }
 
   // Fuerza tipos/formatos de columna requeridos por el sistema destino:
-  // Col1 (índice 0, OREF) = texto ; Col14 (índice 13) = texto ; Col36 (índice 35) = texto ;
-  // Col17 (índice 16, OEXDT) = número sin decimales
-  var TEXT_COLS = [0, 13, 35];
+  // Col1 (índice 0, OREF) = texto ; Col9 (índice 8) = texto ; Col14 (índice 13) = texto ;
+  // Col36 (índice 35) = texto ;
+  // Col17 (índice 16, OEXDT) = fecha como número YYYYMMDD, sin decimales
+  var TEXT_COLS = [0, 8, 13, 35];
   var INT_COLS = [16];
+
+  // ---- Normalización de fecha (Col17) a YYYYMMDD ----
+  // Acepta: DD/MM/YYYY, DD-MM-YYYY, DD.MM.YYYY, YYYY-MM-DD, YYYY/MM/DD, YYYYMMDD,
+  // fecha real de Excel (número de serie), objeto Date e ISO con hora (2026-12-10T00:00:00Z).
+  // Si no se reconoce, devuelve el valor original sin tocarlo.
+  function fechaValidaYMD(y, m, d) {
+    if (y < 1900 || y > 2999 || m < 1 || m > 12 || d < 1 || d > 31) return false;
+    var dt = new Date(y, m - 1, d);
+    return dt.getFullYear() === y && dt.getMonth() === m - 1 && dt.getDate() === d;
+  }
+  function armarYMD(y, m, d, original) {
+    return fechaValidaYMD(y, m, d) ? (y * 10000 + m * 100 + d) : original;
+  }
+  function normalizarFechaYMD(v) {
+    if (v === null || v === undefined || v === '') return v;
+    if (v instanceof Date) {
+      return isNaN(v.getTime()) ? v : armarYMD(v.getFullYear(), v.getMonth() + 1, v.getDate(), v);
+    }
+    var serial = function (n) {
+      var p = XLSX.SSF.parse_date_code(n);
+      return p ? armarYMD(p.y, p.m, p.d, v) : v;
+    };
+    if (typeof v === 'number') {
+      if (v % 1 === 0 && v >= 19000101 && v <= 29991231) {
+        return armarYMD(Math.floor(v / 10000), Math.floor(v / 100) % 100, v % 100, v);
+      }
+      if (v >= 20000 && v < 100000) return serial(v); // fecha de Excel
+      return v;
+    }
+    var s = String(v).trim().replace(/[T\s].*$/, ''); // quita la hora si viene
+    var m;
+    if ((m = /^(\d{4})(\d{2})(\d{2})$/.exec(s))) return armarYMD(+m[1], +m[2], +m[3], v);
+    if ((m = /^(\d{4})[-\/.](\d{1,2})[-\/.](\d{1,2})$/.exec(s))) return armarYMD(+m[1], +m[2], +m[3], v);
+    if ((m = /^(\d{1,2})[-\/.](\d{1,2})[-\/.](\d{4})$/.exec(s))) return armarYMD(+m[3], +m[2], +m[1], v);
+    if (/^\d{5}$/.test(s)) return serial(+s);
+    return v;
+  }
 
   function aoaToFormattedSheet(rows) {
     var ws = XLSX.utils.aoa_to_sheet(rows);
@@ -409,7 +447,8 @@ Aún no se ha generado ningún archivo. Suba un archivo y presione "Procesar y G
         var addr = XLSX.utils.encode_cell({ r: R, c: c });
         var cell = ws[addr];
         if (cell && cell.v !== null && cell.v !== undefined && cell.v !== '') {
-          var num = Number(cell.v);
+          var valInt = (c === 16) ? normalizarFechaYMD(cell.v) : cell.v;
+          var num = Number(valInt);
           if (!isNaN(num)) {
             cell.t = 'n';
             cell.v = Math.trunc(num);
@@ -817,6 +856,13 @@ Aún no se ha generado ningún archivo. Suba un archivo y presione "Procesar y G
     rows.forEach(function (r) {
       while (r.length < 36) r.push(null);
       if (isAruma) r[35] = ARUMA_ORD_CODE;
+      r[16] = normalizarFechaYMD(r[16]); // Col17 siempre como YYYYMMDD
+    });
+    var fechasMal = [];
+    rows.forEach(function (r, i) {
+      if (r[16] !== null && r[16] !== '' && !/^\d{8}$/.test(String(r[16]))) {
+        fechasMal.push('fila ' + (i + 1) + ': "' + r[16] + '"');
+      }
     });
 
     // Agrupar por OREF (pedido), preservando el orden de primera aparición
@@ -872,6 +918,10 @@ Aún no se ha generado ningún archivo. Suba un archivo y presione "Procesar y G
 
     renderGeneratedFiles();
     registerHistorico(state.generatedFiles);
+    if (fechasMal.length) {
+      showError('Col17: ' + fechasMal.length + ' fecha(s) no se pudieron convertir a YYYYMMDD y se dejaron como venían (' +
+        fechasMal.slice(0, 5).join('; ') + (fechasMal.length > 5 ? '; …' : '') + ').');
+    }
     runStockCheck(rows); // cruce ORD vs saldo (WHS + código + lote)
   }
 
